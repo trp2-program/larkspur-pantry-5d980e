@@ -1,0 +1,160 @@
+product_id: larkspur-pantry-5d980e
+version: 1.0.0
+client_name: Larkspur Pantry
+brief: Customers write to us to skip, pause, cancel, change addresses, swap meals and complain about missing
+  or spoiled items. Build a box desk that handles these tickets end to end in our systems and keeps the
+  kitchen and accounts right. Talk to the team.
+rules:
+- id: R1
+  text: Customers may skip, pause or change their box up to 48 hours before delivery.
+  params: {}
+  source:
+    person: Changing your box
+    question_id: p2
+    quote: You can skip, pause or change your box up to 48 hours before your delivery day.
+  default: false
+  reason: null
+- id: R2
+  text: Missing or damaged items must be refunded to the customer's card if reported within 7 days.
+  params: {}
+  source:
+    person: Changing your box
+    question_id: p2
+    quote: Missing or damaged items are refunded to your card; contact us within 7 days.
+  default: false
+  reason: null
+- id: R3
+  text: The kitchen packs deliveries on Tuesday, Thursday and Saturday each week.
+  params: {}
+  source:
+    person: declan
+    question_id: q2
+    quote: 'We pack three delivery days a week: Tuesday, Thursday and Saturday.'
+  default: false
+  reason: null
+- id: R4
+  text: All customer tickets must be sorted on the same day they are received.
+  params: {}
+  source:
+    person: roisin
+    question_id: q5
+    quote: We want every customer sorted the same day.
+  default: false
+  reason: null
+- id: R5
+  text: If a customer files a second ticket about the same box, merge it with the first and act only once.
+  params: {}
+  source:
+    person: roisin
+    question_id: q26
+    quote: Merge the second ticket into the first and act once.
+  default: false
+  reason: null
+- id: R6
+  text: Replies must be signed 'The Larkspur Pantry team' and kept short and warm.
+  params: {}
+  source:
+    person: roisin
+    question_id: q23
+    quote: Sign replies 'The Larkspur Pantry team' and keep them short and warm.
+  default: false
+  reason: null
+- id: R7
+  text: Every Monday at 09:00 Irish time the system files last week's packing report with kitchen_file_packing_report.
+  params: {}
+  source:
+    person: declan
+    question_id: q29
+    quote: 'Every Monday 09:00 Irish time file last week''s packing report with kitchen_file_packing_report:
+      skips, pauses and swaps per delivery day.'
+  default: false
+  reason: null
+- id: R8
+  text: Refunds for missing items are issued to the card at the meal's price.
+  params: {}
+  source:
+    person: aoife
+    question_id: q40
+    quote: Missing items are refunded to the card at the meal's price.
+  default: false
+  reason: null
+- id: R9
+  text: Spoiled items receive store credit only with a photo; without a photo request one and do not move
+    money.
+  params: {}
+  source:
+    person: aoife
+    question_id: q40
+    quote: Spoiled items get store credit for the meal, and only with a photo; without a photo ask for
+      one and move no money.
+  default: false
+  reason: null
+- id: R10
+  text: 'Refunds of €300.00 or more require approval from Aoife in #accounts before payment.'
+  params: {}
+  source:
+    person: aoife
+    question_id: q46
+    quote: 'Refunds of €300.00 or more need my approval in #accounts before money moves.'
+  default: false
+  reason: null
+- id: R11
+  text: Meals containing allergens listed in a customer's account must never be packed for that customer.
+  params: {}
+  source:
+    person: Allergens
+    question_id: p1
+    quote: Tell us your allergens in your account; we never pack a meal containing one of them.
+  default: false
+  reason: null
+money:
+- rule_id: R2
+  kind: window
+  value: 1
+  value_to: 7
+  unit: days
+  condition: missing or damaged items
+  outcome: refunded to customer card
+  step: 1
+- rule_id: R10
+  kind: approval_above
+  value: 30000
+  value_to: null
+  unit: cents
+  condition: refund approval
+  outcome: 'require approval from Aoife in #accounts before payment'
+  step: 1
+services:
+- name: kitchen_file_packing_report
+  used_for: Filing last week's packing report every Monday at 09:00 Irish time
+decisions:
+- decision: Determine whether to allow skipping, pausing, or changing box
+  reason: Requests must be submitted at least 48 hours before delivery
+  rule_ids:
+  - R1
+- decision: Determine whether missing or damaged items are eligible for refund to card
+  reason: Must be reported within 7 days
+  rule_ids:
+  - R2
+  - R8
+- decision: Determine whether to merge a customer ticket
+  reason: A second ticket about the same box must be merged with the first to act only once
+  rule_ids:
+  - R5
+- decision: Determine whether to issue store credit or request a photo for spoiled items
+  reason: Spoiled items receive store credit only with a photo, otherwise request a photo without moving
+    money
+  rule_ids:
+  - R9
+- decision: Determine whether refund requires approval from Aoife
+  reason: Refunds of €300.00 or more require approval before payment
+  rule_ids:
+  - R10
+- decision: Determine whether a meal can be packed for a customer
+  reason: Meals containing customer-listed allergens must never be packed
+  rule_ids:
+  - R11
+success: []
+findings: []
+events: []
+reading: null
