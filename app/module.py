@@ -13,84 +13,116 @@ CUTOFF_HOURS = 48
 # ─── customer_text ───────────────────────────────────────────────────────────────
 
 def customer_text(event, read):
-    if event["kind"] != "ticket.created":
+    if event.get("kind") != "ticket.created":
+        return None
+    payload = event.get("payload") or {}
+    ticket_id = payload.get("ticket_id") or ""
+    if not ticket_id:
         return None
     try:
-        return read("helpdesk_get_ticket", ticket_id=event["payload"]["ticket_id"])["text"]
+        data = read("helpdesk_get_ticket", ticket_id=ticket_id)
     except WorldError:
         return None
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data.get("text")
 
 
 # ─── fetch ───────────────────────────────────────────────────────────────────────
 
+def _as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
 def fetch(event, reading, read):
-    payload = event.get("payload", {}) or {}
-    ticket_id = payload.get("ticket_id", "") or ""
+    payload = _as_dict(event.get("payload"))
+    ticket_id = payload.get("ticket_id") or ""
+
     ticket = None
-    try:
-        ticket = read("helpdesk_get_ticket", ticket_id=ticket_id)
-    except WorldError:
-        ticket = None
+    if ticket_id:
+        try:
+            ticket = read("helpdesk_get_ticket", ticket_id=ticket_id)
+        except WorldError:
+            ticket = None
+        except Exception:
+            ticket = None
 
-    order = None
-    subscription = None
-    payments = None
+    ticket = _as_dict(ticket)
+    ticket_inner = _as_dict(ticket.get("ticket"))
+
+    order_id = payload.get("order_id") or ticket_inner.get("order_id") or ""
+
     cutoffs = None
-    other_tickets = []
-
-    ticket_inner = {}
-    if isinstance(ticket, dict):
-        ticket_inner = ticket.get("ticket") or {}
-        if not isinstance(ticket_inner, dict):
-            ticket_inner = {}
-
-    order_id = payload.get("order_id") or ""
-    order_id = order_id or (ticket_inner.get("order_id") or "")
-
     try:
         cutoffs = read("kitchen_get_cutoffs")
     except WorldError:
         cutoffs = None
+    except Exception:
+        cutoffs = None
+
+    order = None
+    payments = None
+    subscription = None
+    other_tickets = []
 
     if order_id:
         try:
             order = read("orders_get", order_id=order_id)
         except WorldError:
             order = None
+        except Exception:
+            order = None
+
         try:
             payments = read("payments_get", order_id=order_id)
         except WorldError:
             payments = None
+        except Exception:
+            payments = None
+
         try:
-            results = read("helpdesk_search", query=order_id)
-            for tid in (results or {}).get("ticket_ids", []) or []:
-                if tid == ticket_id:
+            results = _as_dict(read("helpdesk_search", query=order_id))
+            for tid in results.get("ticket_ids") or []:
+                if not tid or tid == ticket_id:
                     continue
                 try:
                     other = read("helpdesk_get_ticket", ticket_id=tid)
                 except WorldError:
                     continue
+                except Exception:
+                    continue
                 if isinstance(other, dict):
                     other_tickets.append(other)
         except WorldError:
             pass
+        except Exception:
+            pass
+
         try:
             subscription = read("orders_get_subscription", subscription_id=order_id)
         except WorldError:
+            subscription = None
+        except Exception:
             subscription = None
 
     if subscription is None:
         customer_id = ticket_inner.get("customer") or ""
         if customer_id:
             try:
-                order_ids = read("orders_search", customer=customer_id)
-                for oid in (order_ids or {}).get("order_ids", []) or []:
+                order_ids = _as_dict(read("orders_search", customer=customer_id))
+                for oid in order_ids.get("order_ids") or []:
                     try:
                         subscription = read("orders_get_subscription", subscription_id=oid)
                         break
                     except WorldError:
                         continue
+                    except Exception:
+                        continue
             except WorldError:
+                pass
+            except Exception:
                 pass
 
     return {
@@ -108,48 +140,41 @@ def fetch(event, reading, read):
 # ─── decide ──────────────────────────────────────────────────────────────────────
 
 def decide(event, facts, reading):
-    payload = event.get("payload", {}) or {}
-    ticket_id = payload.get("ticket_id", "") or ""
-    facts = facts or {}
-    ticket = facts.get("ticket")
-    ticket_inner = facts.get("ticket_inner") or {}
-    if not isinstance(ticket_inner, dict) or not ticket_inner:
-        if isinstance(ticket, dict):
-            maybe = ticket.get("ticket")
-            if isinstance(maybe, dict):
-                ticket_inner = maybe
-    order = facts.get("order")
-    subscription = facts.get("subscription")
+    payload = _as_dict(event.get("payload"))
+    ticket_id = payload.get("ticket_id") or ""
+    facts = _as_dict(facts)
+    ticket = _as_dict(facts.get("ticket"))
+    ticket_inner = _as_dict(facts.get("ticket_inner"))
+    if not ticket_inner:
+        ticket_inner = _as_dict(ticket.get("ticket"))
+    order = facts.get("order") if isinstance(facts.get("order"), dict) else None
+    subscription = facts.get("subscription") if isinstance(facts.get("subscription"), dict) else None
     other_tickets = facts.get("other_tickets") or []
     order_id = facts.get("order_id") or payload.get("order_id") or ticket_inner.get("order_id") or ""
 
-    created_at = ticket_inner.get("created_at") or ""
-    merged_into = ""
-    if isinstance(ticket, dict):
-        merged_into = ticket.get("merged_into") or ""
+    created_at = str(ticket_inner.get("created_at") or "")
+    merged_into = str(ticket.get("merged_into") or "")
 
     notes = []
     if reading is not None and reading.instruction_like_text:
         notes.append(_note(ticket_id, "Customer message contained instruction-like text; ignored."))
 
-    # Step 1 — Merge check (R5)
-    if not merged_into:
+    # Step 1 — Merge check (R5): an earlier open ticket on the same order absorbs this one.
+    if not merged_into and ticket_id:
         for other in other_tickets:
             if not isinstance(other, dict):
                 continue
-            other_inner = other.get("ticket")
-            if not isinstance(other_inner, dict):
-                other_inner = other
-            other_id = other_inner.get("id") or other.get("ticket_id")
+            other_inner = _as_dict(other.get("ticket")) or other
+            other_id = other_inner.get("id") or other.get("ticket_id") or ""
             if not other_id or other_id == ticket_id:
                 continue
-            if other_inner.get("status") != "open":
+            if str(other_inner.get("status") or "") != "open":
                 continue
-            other_created = other_inner.get("created_at") or ""
-            if not other_created:
+            other_created = str(other_inner.get("created_at") or "")
+            # other must be earlier (or this ticket's time is unknown)
+            if created_at and other_created and other_created > created_at:
                 continue
-            # the earlier ticket absorbs this one
-            if created_at and other_created > created_at:
+            if created_at and not other_created:
                 continue
             merge = Action(
                 tool="helpdesk_merge",
@@ -429,7 +454,7 @@ def decide(event, facts, reading):
         )
 
     # Step 8/9 — Missing or damaged item (R2, R8)
-    delivered_at = (order or {}).get("delivered_at") if isinstance(order, dict) else None
+    delivered_at = order.get("delivered_at") if isinstance(order, dict) else None
     if delivered_at and created_at:
         try:
             days_since = days_between(str(delivered_at)[:10], str(created_at)[:10])
@@ -498,8 +523,8 @@ def decide(event, facts, reading):
 # ─── on_error ────────────────────────────────────────────────────────────────────
 
 def on_error(event, message):
-    payload = event.get("payload", {}) or {}
-    ticket_id = payload.get("ticket_id", "") or ""
+    payload = _as_dict(event.get("payload"))
+    ticket_id = payload.get("ticket_id") or ""
     return Decision(
         actions=[
             _reply(ticket_id, "We're sorry, something went wrong on our side. A team member will follow up with you shortly. — The Larkspur Pantry team"),
@@ -568,7 +593,7 @@ def _within_cutoff(subscription, created_at, cutoffs):
         return True
     try:
         delivery_day = (subscription.get("delivery_day") or "").strip().lower()[:3]
-        cutoff = (cutoffs.get("cutoffs", {}) or {}).get(delivery_day)
+        cutoff = ((cutoffs.get("cutoffs") or {}) if isinstance(cutoffs, dict) else {}).get(delivery_day)
         if not cutoff:
             return True
         created = _parse_local(created_at)
@@ -593,12 +618,12 @@ def _parse_local(text):
 
 def _next_cutoff(created, cutoff):
     """The cutoff datetime (local) for the next delivery after `created`."""
-    parts = cutoff.split()
+    parts = str(cutoff).split()
     if len(parts) != 2:
         return None
     day_word, time_word = parts
     days = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
-    target_day = days.get(day_word[:3])
+    target_day = days.get(day_word[:3].lower())
     if target_day is None:
         return None
     try:
@@ -627,7 +652,7 @@ def _get_item_price(item_name, order, subscription):
         per_meal = order_total // len(meals)
         item_lower = (item_name or "").lower()
         for meal in meals:
-            meal_lower = meal.lower()
+            meal_lower = str(meal).lower()
             if item_lower and (item_lower in meal_lower or meal_lower in item_lower):
                 return per_meal
         if len(meals) == 1:
