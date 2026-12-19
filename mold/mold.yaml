@@ -157,4 +157,29 @@ decisions:
 success: []
 findings: []
 events: []
-reading: null
+reading:
+  intents:
+  - name: skip
+    when: The customer wants to skip a box for a specific week
+  - name: pause
+    when: The customer wants to pause their subscription until a future week
+  - name: cancel
+    when: The customer wants to cancel their subscription
+  - name: change_address
+    when: The customer wants to update or change the delivery address for their order
+  - name: swap_meal
+    when: The customer wants to swap or change a meal in their box
+  claims:
+  - name: spoiled
+    when: The customer states that an item or meal arrived spoiled
+  - name: photo_provided
+    when: The customer has provided a photo of the affected item
+  details:
+  - name: address
+    when: The new delivery address provided by the customer
+  - name: meal
+    when: The specific meal or replacement meal chosen by the customer
+  - name: until_week
+    when: The target week until which the customer wants to pause the subscription
+  - name: week
+    when: The specific week the customer wants to skip
