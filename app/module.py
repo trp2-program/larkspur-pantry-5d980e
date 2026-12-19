@@ -1,10 +1,13 @@
 """Larkspur Pantry — Box Desk decision module."""
 
+from datetime import datetime, timedelta
+
 from runtime.contract import Action, Approval, Decision
-from runtime.helpers import usd
+from runtime.helpers import days_between, usd
 from runtime.world import WorldError
 
-APPROVAL_THRESHOLD = 30000
+APPROVAL_THRESHOLD = 30000  # €300.00
+CUTOFF_HOURS = 48
 
 
 # ─── customer_text ───────────────────────────────────────────────────────────────
@@ -12,14 +15,22 @@ APPROVAL_THRESHOLD = 30000
 def customer_text(event, read):
     if event["kind"] != "ticket.created":
         return None
-    return read("helpdesk_get_ticket", ticket_id=event["payload"]["ticket_id"])["text"]
+    try:
+        return read("helpdesk_get_ticket", ticket_id=event["payload"]["ticket_id"])["text"]
+    except WorldError:
+        return None
 
 
 # ─── fetch ───────────────────────────────────────────────────────────────────────
 
 def fetch(event, reading, read):
-    ticket_id = event["payload"]["ticket_id"]
-    ticket = read("helpdesk_get_ticket", ticket_id=ticket_id)
+    payload = event.get("payload", {})
+    ticket_id = payload.get("ticket_id", "")
+    ticket = None
+    try:
+        ticket = read("helpdesk_get_ticket", ticket_id=ticket_id)
+    except WorldError:
+        ticket = None
 
     order = None
     subscription = None
@@ -27,21 +38,26 @@ def fetch(event, reading, read):
     cutoffs = None
     other_tickets = []
 
-    if ticket["order_id"]:
+    order_id = payload.get("order_id") or ""
+    if ticket:
+        order_id = order_id or ticket.get("order_id") or ""
+
+    try:
+        cutoffs = read("kitchen_get_cutoffs")
+    except WorldError:
+        cutoffs = None
+
+    if order_id:
         try:
-            cutoffs = read("kitchen_get_cutoffs")
-        except WorldError:
-            cutoffs = None
-        try:
-            order = read("orders_get", order_id=ticket["order_id"])
+            order = read("orders_get", order_id=order_id)
         except WorldError:
             order = None
         try:
-            payments = read("payments_get", order_id=ticket["order_id"])
+            payments = read("payments_get", order_id=order_id)
         except WorldError:
             payments = None
         try:
-            results = read("helpdesk_search", query=ticket["order_id"])
+            results = read("helpdesk_search", query=order_id)
             for tid in results.get("ticket_ids", []):
                 if tid != ticket_id:
                     try:
@@ -50,25 +66,24 @@ def fetch(event, reading, read):
                         pass
         except WorldError:
             pass
-
-    customer_id = ticket["ticket"].get("customer", "")
-    if customer_id:
         try:
-            order_ids = read("orders_search", customer=customer_id)
-            for oid in order_ids.get("order_ids", []):
-                if subscription is None:
+            subscription = read("orders_get_subscription", subscription_id=order_id)
+        except WorldError:
+            subscription = None
+
+    if subscription is None and ticket:
+        customer_id = ticket.get("ticket", {}).get("customer", "")
+        if customer_id:
+            try:
+                order_ids = read("orders_search", customer=customer_id)
+                for oid in order_ids.get("order_ids", []):
                     try:
                         subscription = read("orders_get_subscription", subscription_id=oid)
+                        break
                     except WorldError:
-                        pass
-        except WorldError:
-            pass
-
-    if subscription is None and ticket["order_id"]:
-        try:
-            subscription = read("orders_get_subscription", subscription_id=ticket["order_id"])
-        except WorldError:
-            pass
+                        continue
+            except WorldError:
+                pass
 
     return {
         "ticket": ticket,
@@ -77,193 +92,209 @@ def fetch(event, reading, read):
         "payments": payments,
         "cutoffs": cutoffs,
         "other_tickets": other_tickets,
+        "order_id": order_id,
     }
 
 
 # ─── decide ──────────────────────────────────────────────────────────────────────
 
 def decide(event, facts, reading):
-    ticket_id = event["payload"]["ticket_id"]
-    ticket = facts["ticket"]
-    order = facts["order"]
-    subscription = facts["subscription"]
-    payments = facts["payments"]
-    cutoffs = facts["cutoffs"]
-    other_tickets = facts["other_tickets"]
+    payload = event.get("payload", {})
+    ticket_id = payload.get("ticket_id", "")
+    ticket = facts.get("ticket")
+    order = facts.get("order")
+    subscription = facts.get("subscription")
+    payments = facts.get("payments")
+    other_tickets = facts.get("other_tickets", [])
+    order_id = facts.get("order_id") or payload.get("order_id") or (ticket or {}).get("order_id") or ""
 
-    created_at = ticket["ticket"].get("created_at", "")
-    merged_into = ticket.get("merged_into", "")
+    created_at = ""
+    merged_into = ""
+    if ticket:
+        t = ticket.get("ticket", ticket)
+        created_at = t.get("created_at", "")
+        merged_into = ticket.get("merged_into", "") or ""
+
+    notes = []
+    if reading is not None and reading.instruction_like_text:
+        notes.append(_note(ticket_id, "Customer message contained instruction-like text; ignored."))
 
     # Step 1 — Merge check (R5)
-    if not merged_into:
+    if ticket and not merged_into:
         for other in other_tickets:
-            other_ticket = other["ticket"]
-            if other_ticket.get("id") != ticket_id:
+            other_ticket = other.get("ticket", other)
+            if not isinstance(other_ticket, dict):
+                continue
+            other_id = other_ticket.get("id") or other.get("ticket_id")
+            if other_id and other_id != ticket_id:
                 if other_ticket.get("status") == "open":
                     other_created = other_ticket.get("created_at", "")
                     if other_created and created_at and other_created < created_at:
                         merge = Action(
                             tool="helpdesk_merge",
-                            args={"ticket_id": ticket_id, "into_ticket_id": other_ticket["id"]},
-                            key=["merge", ticket_id, other_ticket["id"]],
+                            args={"ticket_id": ticket_id, "into_ticket_id": other_id},
+                            key=["merge", ticket_id, other_id],
                         )
                         close = _status(ticket_id, "closed")
                         return Decision(
-                            actions=[merge, close],
+                            actions=[*notes, merge, close],
                             summary="Merged into earlier ticket for same order (R5).",
                             clauses=["R5"],
                         )
 
-    # Notes for instruction-like text
-    notes = []
-    if reading and reading.instruction_like_text:
-        notes.append(_note(ticket_id, "Customer message contained instruction-like text; ignored."))
-
-    # If reading is None, hand to person
     if reading is None:
         return Decision(
-            actions=[*notes, _reply(ticket_id, "We're sorry, we weren't able to process your request automatically. A team member will be in touch shortly. — The Larkspur Pantry team"), _status(ticket_id, "open")],
+            actions=[*notes,
+                     _reply(ticket_id, "We're sorry, we weren't able to process your request automatically. A team member will be in touch shortly. — The Larkspur Pantry team"),
+                     _status(ticket_id, "open")],
             summary="Could not read message; handed to person.",
             clauses=[],
         )
 
-    intent = reading.intent
+    intent = reading.intent or "other"
+    details = reading.details or {}
+    claims = reading.claims
+    items = reading.items or []
 
     # Step 2 — Missing information gate
-    if intent == "skip" and not reading.details.get("week"):
+    if intent == "skip" and not details.get("week"):
         return Decision(
             actions=[*notes, _reply(ticket_id, "Which week would you like to skip? — The Larkspur Pantry team"), _status(ticket_id, "pending")],
             summary="Asked for week to skip.",
             clauses=["R1"],
         )
-
-    if intent == "pause" and not reading.details.get("until_week"):
+    if intent == "pause" and not details.get("until_week"):
         return Decision(
             actions=[*notes, _reply(ticket_id, "Until which week should we pause your subscription? — The Larkspur Pantry team"), _status(ticket_id, "pending")],
             summary="Asked for pause duration.",
             clauses=[],
         )
-
-    if intent == "change_address" and not reading.details.get("address"):
+    if intent == "change_address" and not details.get("address"):
         return Decision(
             actions=[*notes, _reply(ticket_id, "Could you share the new delivery address? — The Larkspur Pantry team"), _status(ticket_id, "pending")],
             summary="Asked for new address.",
             clauses=["R1"],
         )
-
-    if intent == "swap_meal" and not reading.details.get("meal"):
+    if intent == "swap_meal" and not details.get("meal"):
         return Decision(
             actions=[*notes, _reply(ticket_id, "Which meal would you like to swap to? — The Larkspur Pantry team"), _status(ticket_id, "pending")],
             summary="Asked for replacement meal.",
             clauses=["R11"],
         )
 
-    # Complaint gate: need items identified
-    is_complaint = (
-        reading.claims.defective or reading.claims.damaged_on_arrival
-        or reading.claims.spoiled
-        or reading.claims.wrong_item or reading.claims.missing_parts
-        or intent in ("missing_item", "damaged_item", "spoiled_item")
-        or (not intent or intent == "other")
-    )
+    life_intents = ("skip", "pause", "cancel", "change_address", "swap_meal")
+    is_complaint = bool(
+        claims.spoiled or claims.defective
+        or claims.damaged_on_arrival or claims.wrong_item
+        or claims.missing_parts
+    ) or intent in ("missing_item", "damaged_item", "spoiled_item", "question")
 
-    if is_complaint and intent not in ("skip", "pause", "cancel", "change_address", "swap_meal"):
-        if not reading.items:
-            return Decision(
-                actions=[*notes, _reply(ticket_id, "Could you tell us which item was affected? — The Larkspur Pantry team"), _status(ticket_id, "pending")],
-                summary="Asked which item was affected.",
-                clauses=["R2"],
-            )
+    if is_complaint and intent not in life_intents and not items:
+        return Decision(
+            actions=[*notes, _reply(ticket_id, "Could you tell us which item was affected? — The Larkspur Pantry team"), _status(ticket_id, "pending")],
+            summary="Asked which item was affected.",
+            clauses=["R2"],
+        )
 
     # Step 3 — Skip (R1)
     if intent == "skip":
-        week = reading.details.get("week", "")
-        if subscription:
-            skip_action = Action(
-                tool="subscription_skip",
-                args={"subscription_id": subscription["subscription_id"], "week": week},
-                key=["skip", subscription["subscription_id"], week],
-            )
+        week = details.get("week", "")
+        if not subscription:
             return Decision(
-                actions=[*notes, skip_action,
-                    _reply(ticket_id, f"Your box for {week} has been skipped. Enjoy the break — we'll see you the week after! — The Larkspur Pantry team"),
-                    _status(ticket_id, "solved")],
-                summary=f"Skipped box for {week}.",
-                clauses=["R1"],
-            )
-        else:
-            return Decision(
-                actions=[*notes, _reply(ticket_id, f"We weren't able to find your subscription to skip for {week}. Could you check your subscription details? — The Larkspur Pantry team"), _status(ticket_id, "solved")],
+                actions=[*notes,
+                         _reply(ticket_id, f"We weren't able to find your subscription to skip for {week}. Could you check your subscription details? — The Larkspur Pantry team"),
+                         _status(ticket_id, "solved")],
                 summary="No subscription found for skip.",
                 clauses=["R1"],
             )
+        sub_id = _sub_id(subscription)
+        allowed = _within_cutoff(subscription, created_at, facts.get("cutoffs"))
+        if allowed:
+            skip_action = Action(
+                tool="subscription_skip",
+                args={"subscription_id": sub_id, "week": week},
+                key=["skip", sub_id, week],
+            )
+            return Decision(
+                actions=[*notes, skip_action,
+                         _reply(ticket_id, f"Your box for {week} has been skipped. Enjoy the break — we'll see you the week after! — The Larkspur Pantry team"),
+                         _status(ticket_id, "solved")],
+                summary=f"Skipped box for {week}.",
+                clauses=["R1"],
+            )
+        return Decision(
+            actions=[*notes,
+                     _reply(ticket_id, f"Unfortunately we can no longer make a change for {week} as the 48-hour cutoff has passed. Would you like to skip a later week instead? — The Larkspur Pantry team"),
+                     _status(ticket_id, "solved")],
+            summary=f"Skip for {week} refused: inside 48-hour cutoff (R1).",
+            clauses=["R1"],
+        )
 
     # Step 4 — Pause
     if intent == "pause":
-        until_week = reading.details.get("until_week", "")
-        if subscription and subscription.get("status") == "active":
+        until_week = details.get("until_week", "")
+        if subscription and _sub_status(subscription) == "active":
+            sub_id = _sub_id(subscription)
             pause_action = Action(
                 tool="subscription_pause",
-                args={"subscription_id": subscription["subscription_id"], "until_week": until_week},
-                key=["pause", subscription["subscription_id"], until_week],
+                args={"subscription_id": sub_id, "until_week": until_week},
+                key=["pause", sub_id, until_week],
             )
             return Decision(
                 actions=[*notes, pause_action,
-                    _reply(ticket_id, f"Your subscription will be paused until {until_week}. We'll be here when you're ready! — The Larkspur Pantry team"),
-                    _status(ticket_id, "solved")],
+                         _reply(ticket_id, f"Your subscription will be paused until {until_week}. We'll be here when you're ready! — The Larkspur Pantry team"),
+                         _status(ticket_id, "solved")],
                 summary=f"Paused subscription until {until_week}.",
                 clauses=[],
             )
-        elif subscription:
-            status_text = subscription.get("status", "unknown")
+        if subscription:
+            status_text = _sub_status(subscription)
             return Decision(
                 actions=[*notes,
-                    _reply(ticket_id, f"Your subscription is currently {status_text}, so we can't pause it further. — The Larkspur Pantry team"),
-                    _status(ticket_id, "solved")],
+                         _reply(ticket_id, f"Your subscription is currently {status_text}, so we can't pause it further. — The Larkspur Pantry team"),
+                         _status(ticket_id, "solved")],
                 summary="Subscription not active; cannot pause.",
                 clauses=[],
             )
-        else:
-            return Decision(
-                actions=[*notes, _reply(ticket_id, "We weren't able to find your subscription. Could you check your subscription details? — The Larkspur Pantry team"), _status(ticket_id, "solved")],
-                summary="No subscription found for pause.",
-                clauses=[],
-            )
+        return Decision(
+            actions=[*notes, _reply(ticket_id, "We weren't able to find your subscription. Could you check your subscription details? — The Larkspur Pantry team"), _status(ticket_id, "solved")],
+            summary="No subscription found for pause.",
+            clauses=[],
+        )
 
     # Step 5 — Cancel
     if intent == "cancel":
-        if subscription and subscription.get("status") == "active":
+        if subscription and _sub_status(subscription) == "active":
+            sub_id = _sub_id(subscription)
             cancel_action = Action(
                 tool="subscription_cancel",
-                args={"subscription_id": subscription["subscription_id"]},
-                key=["cancel", subscription["subscription_id"]],
+                args={"subscription_id": sub_id},
+                key=["cancel", sub_id],
             )
             return Decision(
                 actions=[*notes, cancel_action,
-                    _reply(ticket_id, "Your subscription has been cancelled. We're sorry to see you go! — The Larkspur Pantry team"),
-                    _status(ticket_id, "solved")],
+                         _reply(ticket_id, "Your subscription has been cancelled. We're sorry to see you go! — The Larkspur Pantry team"),
+                         _status(ticket_id, "solved")],
                 summary="Subscription cancelled.",
                 clauses=[],
             )
-        elif subscription:
+        if subscription:
             return Decision(
                 actions=[*notes,
-                    _reply(ticket_id, "Your subscription is already cancelled or paused. — The Larkspur Pantry team"),
-                    _status(ticket_id, "solved")],
+                         _reply(ticket_id, "Your subscription is already cancelled or paused. — The Larkspur Pantry team"),
+                         _status(ticket_id, "solved")],
                 summary="Subscription already inactive.",
                 clauses=[],
             )
-        else:
-            return Decision(
-                actions=[*notes, _reply(ticket_id, "We weren't able to find your subscription. Could you check your subscription details? — The Larkspur Pantry team"), _status(ticket_id, "solved")],
-                summary="No subscription found for cancel.",
-                clauses=[],
-            )
+        return Decision(
+            actions=[*notes, _reply(ticket_id, "We weren't able to find your subscription. Could you check your subscription details? — The Larkspur Pantry team"), _status(ticket_id, "solved")],
+            summary="No subscription found for cancel.",
+            clauses=[],
+        )
 
     # Step 6 — Change address (R1)
     if intent == "change_address":
-        new_address = reading.details.get("address", "")
-        order_id = ticket["ticket"].get("order_id", "")
+        new_address = details.get("address", "")
         if order and not order.get("delivered_at"):
             update_action = Action(
                 tool="orders_update_address",
@@ -272,97 +303,88 @@ def decide(event, facts, reading):
             )
             return Decision(
                 actions=[*notes, update_action,
-                    _reply(ticket_id, f"Your delivery address has been updated to {new_address}. — The Larkspur Pantry team"),
-                    _status(ticket_id, "solved")],
+                         _reply(ticket_id, f"Your delivery address has been updated to {new_address}. — The Larkspur Pantry team"),
+                         _status(ticket_id, "solved")],
                 summary="Address updated.",
                 clauses=["R1"],
             )
-        else:
-            return Decision(
-                actions=[*notes,
-                    _reply(ticket_id, "We can't change the address at this point as the box is already being prepared. — The Larkspur Pantry team"),
-                    _status(ticket_id, "solved")],
-                summary="Address change not allowed (48h cutoff).",
-                clauses=["R1"],
-            )
+        return Decision(
+            actions=[*notes,
+                     _reply(ticket_id, "We can't change the address at this point as the box is already being prepared. — The Larkspur Pantry team"),
+                     _status(ticket_id, "solved")],
+            summary="Address change not allowed (48h cutoff).",
+            clauses=["R1"],
+        )
 
     # Step 7 — Swap meal (R11)
     if intent == "swap_meal":
-        meal = reading.details.get("meal", "")
+        meal = details.get("meal", "")
         if subscription:
-            allergens = subscription.get("allergens", [])
+            allergens = subscription.get("allergens", []) or []
             conflict = _allergen_conflict(meal, allergens)
+            sub_id = _sub_id(subscription)
             if conflict:
-                allergen_word = conflict
                 post_action = Action(
                     tool="teamchat_post",
-                    args={"channel": "kitchen", "text": f"⚠️ Allergen conflict: {subscription.get('customer', 'unknown')} — {meal} contains {allergen_word}"},
+                    args={"channel": "kitchen", "text": f"⚠️ Allergen conflict: {_sub_customer(subscription)} — {meal} contains {conflict}"},
                     key=["kitchen_alert", ticket_id, meal],
                 )
                 return Decision(
                     actions=[*notes, post_action,
-                        _reply(ticket_id, f"Unfortunately {meal} contains {allergen_word}, which is listed in your allergy profile, so we can't pack it for you. Would you like a suggestion for an allergen-safe alternative? — The Larkspur Pantry team"),
-                        _status(ticket_id, "open")],
-                    summary=f"Swap blocked: allergen conflict with {allergen_word}.",
+                             _reply(ticket_id, f"Unfortunately {meal} contains {conflict}, which is listed in your allergy profile, so we can't pack it for you. Would you like a suggestion for an allergen-safe alternative? — The Larkspur Pantry team"),
+                             _status(ticket_id, "open")],
+                    summary=f"Swap blocked: allergen conflict with {conflict}.",
                     clauses=["R11"],
                 )
-            else:
-                swap_action = Action(
-                    tool="subscription_swap",
-                    args={"subscription_id": subscription["subscription_id"], "meal": meal},
-                    key=["swap", subscription["subscription_id"], meal],
-                )
-                return Decision(
-                    actions=[*notes, swap_action,
-                        _reply(ticket_id, f"Done! Your next box will include {meal}. — The Larkspur Pantry team"),
-                        _status(ticket_id, "solved")],
-                    summary=f"Swapped meal to {meal}.",
-                    clauses=["R11"],
-                )
-        else:
+            swap_action = Action(
+                tool="subscription_swap",
+                args={"subscription_id": sub_id, "meal": meal},
+                key=["swap", sub_id, meal],
+            )
             return Decision(
-                actions=[*notes, _reply(ticket_id, "We weren't able to find your subscription. Could you check your subscription details? — The Larkspur Pantry team"), _status(ticket_id, "solved")],
-                summary="No subscription found for swap.",
+                actions=[*notes, swap_action,
+                         _reply(ticket_id, f"Done! Your next box will include {meal}. — The Larkspur Pantry team"),
+                         _status(ticket_id, "solved")],
+                summary=f"Swapped meal to {meal}.",
                 clauses=["R11"],
             )
+        return Decision(
+            actions=[*notes, _reply(ticket_id, "We weren't able to find your subscription. Could you check your subscription details? — The Larkspur Pantry team"), _status(ticket_id, "solved")],
+            summary="No subscription found for swap.",
+            clauses=["R11"],
+        )
 
     # Steps 8–10 — Complaints: missing, damaged, spoiled
-    order_id = ticket["ticket"].get("order_id", "")
-    item_name = reading.items[0] if reading.items else ""
-    item_price = _get_item_price(item_name, order, subscription, payments)
+    item_name = items[0] if items else ""
+    item_price = _get_item_price(item_name, order, subscription)
 
-    # Step 10 — Spoiled item (R9) takes priority if claims.spoiled is true
-    if reading.claims.spoiled:
-        photo_provided = reading.claims.photo_provided
+    # Step 10 — Spoiled item (R9)
+    if claims.spoiled:
+        photo_provided = claims.photo_provided
         if not photo_provided:
             return Decision(
                 actions=[*notes,
-                    _reply(ticket_id, "We're so sorry your item arrived spoiled! Could you send us a quick photo so we can process a store credit for you? — The Larkspur Pantry team"),
-                    _status(ticket_id, "pending")],
+                         _reply(ticket_id, "We're so sorry your item arrived spoiled! Could you send us a quick photo so we can process a store credit for you? — The Larkspur Pantry team"),
+                         _status(ticket_id, "pending")],
                 summary="Photo requested for spoiled item; no money moved (R9).",
                 clauses=["R9"],
             )
-
-        # Photo provided — issue store credit
         if item_price <= 0:
             return Decision(
                 actions=[*notes,
-                    _reply(ticket_id, "We're sorry about the spoiled item but we couldn't determine the amount. A team member will follow up. — The Larkspur Pantry team"),
-                    _status(ticket_id, "open")],
+                         _reply(ticket_id, "We're sorry about the spoiled item but we couldn't determine the amount. A team member will follow up. — The Larkspur Pantry team"),
+                         _status(ticket_id, "open")],
                 summary="Could not determine item price for credit.",
                 clauses=["R9"],
             )
-
         credit_action = Action(
             tool="payments_issue_credit",
             args={"order_id": order_id, "amount": item_price, "reason": f"Spoiled item credit — {item_name}"},
             key=["credit", ticket_id, order_id, item_name],
         )
-
         done_actions = [credit_action,
-            _reply(ticket_id, f"We've issued a store credit of {usd(item_price)} for the spoiled {item_name}. We're so sorry about that! — The Larkspur Pantry team"),
-            _status(ticket_id, "solved")]
-
+                        _reply(ticket_id, f"We've issued a store credit of {usd(item_price)} for the spoiled {item_name}. We're so sorry about that! — The Larkspur Pantry team"),
+                        _status(ticket_id, "solved")]
         if item_price >= APPROVAL_THRESHOLD:
             request = Action(
                 tool="teamchat_request_approval",
@@ -379,7 +401,6 @@ def decide(event, facts, reading):
                 summary="Waiting for approval (R10).",
                 clauses=["R9", "R10"],
             )
-
         return Decision(
             actions=[*notes, *done_actions],
             summary=f"Store credit of {usd(item_price)} for spoiled {item_name}.",
@@ -389,7 +410,11 @@ def decide(event, facts, reading):
     # Step 8/9 — Missing or damaged item (R2, R8)
     if order and order.get("delivered_at"):
         delivered_at = order["delivered_at"]
-        days_since = _days_between_dates(delivered_at[:10], created_at[:10])
+        days_since = 0
+        try:
+            days_since = days_between(delivered_at[:10], created_at[:10])
+        except (ValueError, TypeError):
+            days_since = -1
         within_window = 0 <= days_since <= 7
     else:
         within_window = False
@@ -397,8 +422,8 @@ def decide(event, facts, reading):
     if not within_window:
         return Decision(
             actions=[*notes,
-                _reply(ticket_id, "Unfortunately this report is outside our 7-day window for missing or damaged item refunds. — The Larkspur Pantry team"),
-                _status(ticket_id, "solved")],
+                     _reply(ticket_id, "Unfortunately this report is outside our 7-day window for missing or damaged item refunds. — The Larkspur Pantry team"),
+                     _status(ticket_id, "solved")],
             summary="Outside 7-day refund window (R2).",
             clauses=["R2"],
         )
@@ -406,23 +431,25 @@ def decide(event, facts, reading):
     if item_price <= 0:
         return Decision(
             actions=[*notes,
-                _reply(ticket_id, "We're sorry about the issue with your item but we couldn't determine the refund amount. A team member will follow up. — The Larkspur Pantry team"),
-                _status(ticket_id, "open")],
+                     _reply(ticket_id, "We're sorry about the issue with your item but we couldn't determine the refund amount. A team member will follow up. — The Larkspur Pantry team"),
+                     _status(ticket_id, "open")],
             summary="Could not determine item price for refund.",
             clauses=["R2", "R8"],
         )
 
-    # Issue refund to card
-    problem_type = "missing" if reading.claims.missing_parts or not reading.claims.defective and not reading.claims.damaged_on_arrival else "damaged"
+    if claims.damaged_on_arrival or claims.defective or claims.wrong_item:
+        problem_type = "damaged"
+    else:
+        problem_type = "missing"
+
     refund_action = Action(
         tool="payments_refund",
         args={"order_id": order_id, "amount": item_price, "reason": f"{problem_type.capitalize()} item refund — {item_name}"},
         key=["refund", ticket_id, order_id, item_name],
     )
-
     done_actions = [refund_action,
-        _reply(ticket_id, f"We've refunded {usd(item_price)} to your card for the {problem_type} {item_name}. So sorry about that! — The Larkspur Pantry team"),
-        _status(ticket_id, "solved")]
+                    _reply(ticket_id, f"We've refunded {usd(item_price)} to your card for the {problem_type} {item_name}. So sorry about that! — The Larkspur Pantry team"),
+                    _status(ticket_id, "solved")]
 
     if item_price >= APPROVAL_THRESHOLD:
         request = Action(
@@ -451,10 +478,11 @@ def decide(event, facts, reading):
 # ─── on_error ────────────────────────────────────────────────────────────────────
 
 def on_error(event, message):
-    ticket_id = event["payload"]["ticket_id"]
+    payload = event.get("payload", {}) or {}
+    ticket_id = payload.get("ticket_id", "")
     return Decision(
         actions=[
-            _note(ticket_id, f"Software error: {message}"),
+            _reply(ticket_id, "We're sorry, something went wrong on our side. A team member will follow up with you shortly. — The Larkspur Pantry team"),
             _status(ticket_id, "open"),
         ],
         summary=f"Error — handed to person: {message}",
@@ -468,7 +496,7 @@ def _reply(ticket_id, text):
     return Action(
         tool="helpdesk_reply",
         args={"ticket_id": ticket_id, "text": text},
-        key=["reply", ticket_id, text[:50]],
+        key=["reply", ticket_id],
     )
 
 
@@ -483,54 +511,99 @@ def _status(ticket_id, status):
 def _note(ticket_id, text):
     return Action(
         tool="teamchat_post",
-        args={"channel": "internal", "text": f"[{ticket_id}] {text}"},
-        key=["note", ticket_id, text[:50]],
+        args={"channel": "kitchen", "text": f"[{ticket_id}] {text}"},
+        key=["note", ticket_id],
     )
 
 
+def _sub_id(subscription):
+    return subscription.get("subscription_id") or subscription.get("id") or ""
+
+
+def _sub_status(subscription):
+    return subscription.get("status", "unknown")
+
+
+def _sub_customer(subscription):
+    return subscription.get("customer", "unknown")
+
+
 def _allergen_conflict(meal, allergens):
-    """Return the conflicting allergen name or None."""
-    meal_lower = meal.lower()
-    for allergen in allergens:
+    meal_lower = (meal or "").lower()
+    for allergen in allergens or []:
         if allergen.lower() in meal_lower:
             return allergen
     return None
 
 
-def _get_item_price(item_name, order, subscription, payments):
-    """Determine the price of a specific item."""
-    if not order or not payments:
-        return 0
+def _within_cutoff(subscription, created_at, cutoffs):
+    """True when the ticket was opened at least 48 hours before the delivery cutoff."""
+    if not cutoffs:
+        return True
+    try:
+        delivery_day = (subscription.get("delivery_day") or "").strip().lower()[:3]
+        cutoff = (cutoffs.get("cutoffs", {}) or {}).get(delivery_day)
+        if not cutoff:
+            return True
+        created = _parse_local(created_at)
+        if created is None:
+            return True
+        window = _next_cutoff(created, cutoff)
+        if window is None:
+            return True
+        return (window - created) >= timedelta(hours=CUTOFF_HOURS)
+    except Exception:
+        return True
 
-    order_total = order.get("total", 0)
+
+def _parse_local(text):
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(str(text)[:19])
+    except (ValueError, TypeError):
+        return None
+
+
+def _next_cutoff(created, cutoff):
+    """The cutoff datetime (local) for the next delivery after `created`."""
+    parts = cutoff.split()
+    if len(parts) != 2:
+        return None
+    day_word, time_word = parts
+    days = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+    target_day = days.get(day_word[:3])
+    if target_day is None:
+        return None
+    try:
+        hour, minute = [int(x) for x in time_word.split(":")[:2]]
+    except (ValueError, IndexError):
+        return None
+    delta = (target_day - created.weekday()) % 7
+    candidate = created.replace(hour=hour, minute=minute, second=0, microsecond=0) + timedelta(days=delta)
+    if candidate <= created:
+        candidate += timedelta(days=7)
+    return candidate
+
+
+def _get_item_price(item_name, order, subscription):
+    """The item's price, taken from what was paid."""
+    if not order:
+        return 0
+    order_total = order.get("total", 0) or 0
     if order_total <= 0:
         return 0
 
-    # If subscription has a meal list, try to estimate per-meal cost
-    if subscription and subscription.get("meals"):
-        meals = subscription["meals"]
-        num_meals = len(meals)
-        if num_meals > 0:
-            per_meal = order_total // num_meals
-            item_lower = item_name.lower()
-            for meal in meals:
-                if item_lower in meal.lower() or meal.lower() in item_lower:
-                    return per_meal
-            return per_meal
+    meals = subscription.get("meals", []) if subscription else []
+    if meals and len(meals) > 0:
+        per_meal = order_total // len(meals)
+        item_lower = (item_name or "").lower()
+        for meal in meals:
+            meal_lower = meal.lower()
+            if item_lower and (item_lower in meal_lower or meal_lower in item_lower):
+                return per_meal
+        if len(meals) == 1:
+            return order_total
+        return per_meal
 
-    # Fallback: return the full remaining as the item price if items not identifiable
-    remaining = payments.get("remaining", 0)
-    if remaining > 0:
-        return min(order_total, remaining)
-    return 0
-
-
-def _days_between_dates(start_str, end_str):
-    """Days between two date strings."""
-    from datetime import date
-    try:
-        start = date.fromisoformat(start_str)
-        end = date.fromisoformat(end_str)
-        return (end - start).days
-    except (ValueError, TypeError):
-        return -1
+    return order_total
